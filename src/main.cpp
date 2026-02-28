@@ -3,16 +3,22 @@
 #include "driver/twai.h"
 #include "config.h"
 #include "gvret.h"
+#include "can_ring.h"
 
 GVRET gvret(SAVVYPORT);
 
-void sendGVRETFrame(const twai_message_t &msg) {
+CANRing canRing;
+
+volatile uint32_t droppedFrames = 0;
+
+void sendGVRETFrame(const twai_message_t &msg)
+{
   uint8_t packet[32];
   int idx = 0;
 
   packet[idx++] = 0xF1;
-  packet[idx++] = 0;   // length L placeholder
-  packet[idx++] = 0;   // length H placeholder
+  packet[idx++] = 0; // length L placeholder
+  packet[idx++] = 0; // length H placeholder
   packet[idx++] = 0x01;
 
   uint32_t timestamp = millis();
@@ -36,10 +42,75 @@ void sendGVRETFrame(const twai_message_t &msg) {
   SAVVYPORT.write(packet, idx);
 }
 
+void canTask(void *arg)
+{
+  twai_message_t msg;
+
+  while (1)
+  {
+    if (twai_receive(&msg, portMAX_DELAY) == ESP_OK)
+    {
+      CANFrameLite frame;
+
+      frame.id = msg.identifier;
+      frame.dlc = msg.data_length_code;
+      frame.flags = (msg.flags & TWAI_MSG_FLAG_EXTD) ? 1 : 0;
+
+      for (int i = 0; i < 8; i++)
+      {
+        if (i < msg.data_length_code)
+          frame.data[i] = msg.data[i];
+        else
+          frame.data[i] = 0;
+      }
+
+      if (!canRing.push(frame)) // if full, frame dropped silently
+        droppedFrames = droppedFrames + 1;
+    }
+  }
+}
+
+void usbTask(void *arg)
+{
+    CANFrameLite frame;
+
+    uint8_t txBuffer[256];
+    int txLen = 0;
+
+    while (1)
+    {
+        bool sentSomething = false;
+
+        while (canRing.pop(frame))
+        {
+            uint8_t frameBuf[32];
+            int frameLen = gvret.buildFrame(frame, frameBuf); // we'll add this
+
+            if (txLen + frameLen > sizeof(txBuffer))
+                break;
+
+            memcpy(&txBuffer[txLen], frameBuf, frameLen);
+            txLen += frameLen;
+
+            sentSomething = true;
+        }
+
+        if (txLen > 0 && SAVVYPORT.availableForWrite() >= txLen)
+        {
+            SAVVYPORT.write(txBuffer, txLen);
+            txLen = 0;
+        }
+
+        if (!sentSomething)
+            vTaskDelay(1);
+    }
+}
+
 void setup()
 {
   gvret.begin(1000000);
 
+  DEBUGPORT.setTxBufferSize(1024);
   DEBUGPORT.begin(2000000, SERIAL_8N1, 17, 18);
 
   SAVVYPORT.println("SAVVYPORT test");
@@ -63,21 +134,54 @@ void setup()
 
   twai_driver_install(&g_config, &t_config, &f_config);
   twai_start();
+
+  xTaskCreatePinnedToCore(
+      canTask,
+      "CAN Task",
+      4096,
+      NULL,
+      3,
+      NULL,
+      0);
+
+  xTaskCreatePinnedToCore(
+      usbTask,
+      "USB Task",
+      4096,
+      NULL,
+      1,
+      NULL,
+      1);
 }
 
 void loop()
 {
-  // 1️⃣ Handle incoming GVRET commands
-  gvret.loop();
+  gvret.loop(); // only handshake handling
 
-  // 2️⃣ Read CAN frame
-  twai_message_t message;
+  static uint32_t lastPrint = 0;
 
-  if (twai_receive(&message, pdMS_TO_TICKS(1)) == ESP_OK)
+  if (millis() - lastPrint > 2000)
   {
-    gvret.sendCANFrame(message);
-    // sendGVRETFrame(message);
+    lastPrint = millis();
+    DEBUG("Dropped frames: %lu\r\n", droppedFrames);
   }
 
-  yield();
+  vTaskDelay(1);
 }
+
+// void loop()
+// {
+//   // 1️⃣ Handle incoming GVRET commands
+//   gvret.loop();
+
+//   // 2️⃣ Read CAN frame
+//   twai_message_t message;
+
+//   if (twai_receive(&message, pdMS_TO_TICKS(1)) == ESP_OK)
+//   {
+//     gvret.sendCANFrame(message);
+//     // sendGVRETFrame(message);
+//   }
+
+//   yield();
+// }

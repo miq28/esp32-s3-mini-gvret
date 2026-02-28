@@ -40,7 +40,7 @@
 
 #endif
 
-#define DEBUG_FAST
+// #define DEBUG_FAST
 
 #ifdef DEBUG_FAST
 #define DEBUGFAST(...) DEBUGPORT.printf(__VA_ARGS__)
